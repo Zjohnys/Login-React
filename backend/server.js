@@ -6,14 +6,28 @@ const FacebookStrategy = require('passport-facebook').Strategy;
 const AppleStrategy = require('passport-apple').Strategy;
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
+const mongoose = require('mongoose');
 require('dotenv').config();
 
 const app = express();
 app.use(cors());
 app.use(express.json());
 
-// Mock user database
-let users = [];
+// Connect to MongoDB
+mongoose.connect(process.env.MONGODB_URI || 'mongodb://localhost:27017/loginapp')
+  .then(() => console.log('Connected to MongoDB'))
+  .catch(err => console.error('MongoDB connection error:', err));
+
+// User schema
+const userSchema = new mongoose.Schema({
+  email: { type: String, unique: true },
+  password: String,
+  name: String,
+  googleId: String,
+  facebookId: String,
+  appleId: String
+});
+const User = mongoose.model('User', userSchema);
 
 // Passport setup
 passport.use(new GoogleStrategy({
@@ -21,14 +35,17 @@ passport.use(new GoogleStrategy({
     clientSecret: process.env.GOOGLE_CLIENT_SECRET,
     callbackURL: "/auth/google/callback"
   },
-  function(accessToken, refreshToken, profile, cb) {
-    // Find or create user
-    let user = users.find(u => u.googleId === profile.id);
-    if (!user) {
-      user = { id: users.length + 1, googleId: profile.id, email: profile.emails[0].value, name: profile.displayName };
-      users.push(user);
+  async function(accessToken, refreshToken, profile, cb) {
+    try {
+      let user = await User.findOne({ googleId: profile.id });
+      if (!user) {
+        user = new User({ googleId: profile.id, email: profile.emails[0].value, name: profile.displayName });
+        await user.save();
+      }
+      return cb(null, user);
+    } catch (err) {
+      return cb(err);
     }
-    return cb(null, user);
   }
 ));
 
@@ -38,13 +55,17 @@ passport.use(new FacebookStrategy({
     callbackURL: "/auth/facebook/callback",
     profileFields: ['id', 'emails', 'name']
   },
-  function(accessToken, refreshToken, profile, cb) {
-    let user = users.find(u => u.facebookId === profile.id);
-    if (!user) {
-      user = { id: users.length + 1, facebookId: profile.id, email: profile.emails[0].value, name: profile.displayName };
-      users.push(user);
+  async function(accessToken, refreshToken, profile, cb) {
+    try {
+      let user = await User.findOne({ facebookId: profile.id });
+      if (!user) {
+        user = new User({ facebookId: profile.id, email: profile.emails[0].value, name: profile.displayName });
+        await user.save();
+      }
+      return cb(null, user);
+    } catch (err) {
+      return cb(err);
     }
-    return cb(null, user);
   }
 ));
 
@@ -53,65 +74,84 @@ passport.use(new AppleStrategy({
     teamID: process.env.APPLE_TEAM_ID,
     callbackURL: "/auth/apple/callback",
     keyID: process.env.APPLE_KEY_ID,
-    privateKeyLocation: process.env.APPLE_PRIVATE_KEY_PATH
+    privateKey: process.env.APPLE_PRIVATE_KEY
   },
-  function(accessToken, refreshToken, idToken, profile, cb) {
-    let user = users.find(u => u.appleId === profile.id);
-    if (!user) {
-      user = { id: users.length + 1, appleId: profile.id, email: profile.email, name: profile.name };
-      users.push(user);
+  async function(accessToken, refreshToken, idToken, profile, cb) {
+    try {
+      let user = await User.findOne({ appleId: profile.id });
+      if (!user) {
+        user = new User({ appleId: profile.id, email: profile.email, name: profile.name });
+        await user.save();
+      }
+      return cb(null, user);
+    } catch (err) {
+      return cb(err);
     }
-    return cb(null, user);
   }
 ));
 
-passport.serializeUser((user, done) => done(null, user.id));
-passport.deserializeUser((id, done) => {
-  const user = users.find(u => u.id === id);
-  done(null, user);
+passport.serializeUser((user, done) => done(null, user._id));
+passport.deserializeUser(async (id, done) => {
+  try {
+    const user = await User.findById(id);
+    done(null, user);
+  } catch (err) {
+    done(err);
+  }
 });
 
 // Routes
-app.post('/register', async (req, res) => {
-  const { email, password, name } = req.body;
-  const hashedPassword = await bcrypt.hash(password, 10);
-  const user = { id: users.length + 1, email, password: hashedPassword, name };
-  users.push(user);
-  res.status(201).json({ message: 'User registered' });
-});
-
-app.post('/login', async (req, res) => {
-  const { email, password } = req.body;
-  const user = users.find(u => u.email === email);
-  if (!user || !await bcrypt.compare(password, user.password)) {
-    return res.status(401).json({ message: 'Invalid credentials' });
+app.post('/api/auth/register', async (req, res) => {
+  try {
+    const { email, password, name } = req.body;
+    const existingUser = await User.findOne({ email });
+    if (existingUser) return res.status(400).json({ message: 'User already exists' });
+    const hashedPassword = await bcrypt.hash(password, 10);
+    const user = new User({ email, password: hashedPassword, name });
+    await user.save();
+    res.status(201).json({ message: 'User registered successfully' });
+  } catch (err) {
+    res.status(500).json({ message: 'Server error' });
   }
-  const token = jwt.sign({ id: user.id }, process.env.JWT_SECRET);
-  res.json({ token });
 });
 
-app.post('/forgot-password', (req, res) => {
-  // Simulate sending email
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    const { email, password } = req.body;
+    const user = await User.findOne({ email });
+    if (!user || !await bcrypt.compare(password, user.password)) {
+      return res.status(401).json({ message: 'Invalid credentials' });
+    }
+    const token = jwt.sign({ id: user._id }, process.env.JWT_SECRET);
+    res.json({ token, user: { id: user._id, email: user.email, name: user.name } });
+  } catch (err) {
+    res.status(500).json({ message: 'Server error' });
+  }
+});
+
+app.post('/api/auth/forgot-password', async (req, res) => {
+  // Simulate sending email - in production, integrate with email service
   res.json({ message: 'Password reset email sent' });
 });
 
 // Social auth routes
 app.get('/auth/google', passport.authenticate('google', { scope: ['profile', 'email'] }));
 app.get('/auth/google/callback', passport.authenticate('google', { failureRedirect: '/login' }), (req, res) => {
-  const token = jwt.sign({ id: req.user.id }, process.env.JWT_SECRET);
-  res.redirect(`http://localhost:3000?token=${token}`);
+  const token = jwt.sign({ id: req.user._id }, process.env.JWT_SECRET);
+  res.redirect(`http://localhost:5173?token=${token}`);
 });
 
 app.get('/auth/facebook', passport.authenticate('facebook', { scope: ['email'] }));
 app.get('/auth/facebook/callback', passport.authenticate('facebook', { failureRedirect: '/login' }), (req, res) => {
-  const token = jwt.sign({ id: req.user.id }, process.env.JWT_SECRET);
-  res.redirect(`http://localhost:3000?token=${token}`);
+  const token = jwt.sign({ id: req.user._id }, process.env.JWT_SECRET);
+  res.redirect(`http://localhost:5173?token=${token}`);
 });
 
 app.get('/auth/apple', passport.authenticate('apple'));
 app.get('/auth/apple/callback', passport.authenticate('apple', { failureRedirect: '/login' }), (req, res) => {
-  const token = jwt.sign({ id: req.user.id }, process.env.JWT_SECRET);
-  res.redirect(`http://localhost:3000?token=${token}`);
+  const token = jwt.sign({ id: req.user._id }, process.env.JWT_SECRET);
+  res.redirect(`http://localhost:5173?token=${token}`);
 });
 
-app.listen(5000, () => console.log('Server running on port 5000'));
+const PORT = process.env.PORT || 5000;
+app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
